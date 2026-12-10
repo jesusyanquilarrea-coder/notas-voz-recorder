@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#103a42">
+<title>Grabadora · Notas de voz</title>
+<style>
+:root{font:16px system-ui,sans-serif;color:#142c36;background:#eef4f5}
+*{box-sizing:border-box}body{margin:0}header{background:#103a42;color:white;padding:22px max(18px,calc((100% - 680px)/2))}
+main{max-width:680px;margin:auto;padding:20px 16px 50px}
+section{background:white;border:1px solid #d8e3e5;border-radius:18px;padding:18px;margin:14px 0}
+h1{font-size:1.45rem;margin:0}h2{font-size:1.15rem;margin:0 0 14px}
+label{display:block;font-weight:600;margin:12px 0 6px}
+input{width:100%;padding:12px;border:1px solid #b9c9ce;border-radius:10px;font:inherit}
+button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:13px;min-height:48px;cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0}
+.start{background:#b4232f;color:white}.stop{background:#263b46;color:white}
+.save{background:#0f695d;color:white;width:100%}.secondary{background:#e2efed;color:#124c45;width:100%;margin-top:10px}
+.status{padding:11px;border-radius:10px;background:#f3e9e9;color:#8b2029;line-height:1.45}
+.transcript{min-height:100px;max-height:260px;overflow:auto;white-space:pre-wrap;line-height:1.55;background:#f1f6f6;padding:13px;border-radius:10px;color:#26434b}
+.muted{color:#5c7078;font-size:.9rem;line-height:1.5}
+details summary{cursor:pointer;font-weight:650}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<header><h1>Grabadora · Notas de voz</h1></header>
+<main>
+<section>
+<h2>Conexión con tu aplicativo</h2>
+<p class="muted">Introduce una sola vez el enlace /exec de Apps Script y el código de acceso configurado en sus propiedades. Estos datos se guardan solo en este navegador.</p>
+<label for="gasUrl">URL de tu aplicación Apps Script (/exec)</label>
+<input id="gasUrl" type="url" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="url">
+<label for="token">Código privado SHORTCUT_TOKEN</label>
+<input id="token" type="password" placeholder="Pega aquí tu código privado" autocomplete="off">
+<button id="saveConfig" class="secondary" type="button">Guardar conexión en este dispositivo</button>
+<p id="configStatus" class="muted" aria-live="polite"></p>
+</section>
+
+<section>
+<h2>Nueva grabación</h2>
+<div class="grid">
+<button id="start" class="start" type="button">● GRABAR</button>
+<button id="stop" class="stop" type="button" disabled>■ STOP</button>
+</div>
+<p id="recordStatus" class="status">Pulsa Grabar y permite el acceso al micrófono cuando el navegador lo solicite.</p>
+<h3>Transcripción preliminar</h3>
+<div id="transcript" class="transcript" aria-live="polite">El texto reconocido por el navegador aparecerá aquí cuando sea compatible. Gemini hará la transcripción completa y el análisis al terminar.</div>
+<p class="muted">Mantén esta página abierta durante la grabación. Al pulsar STOP se enviará el audio a Apps Script y Gemini generará la nota, el resumen y las tareas.</p>
+</section>
+<section>
+<h2>Después de enviar</h2>
+<p class="muted">La página confirma el envío al servidor, pero no puede leer directamente la respuesta de Apps Script por la política de seguridad entre dominios. Abre tu aplicativo principal y pulsa «Actualizar notas y tareas» para ver el resultado de Gemini.</p>
+<button id="openApp" class="secondary" type="button">Abrir aplicativo principal</button>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let recorder=null,stream=null,chunks=[],recognition=null,finalText='',busy=false;
+const CFG='notasVozRecorderConfig';
+
+function loadConfig(){
+  try{
+    const c=JSON.parse(localStorage.getItem(CFG)||'{}');
+    $('gasUrl').value=c.url||'';
+    $('token').value=c.token||'';
+    $('configStatus').textContent=c.url&&c.token?'Conexión guardada en este dispositivo.':'Falta configurar el enlace y el código privado.';
+  }catch(e){}
+}
+function getConfig(){
+  const url=$('gasUrl').value.trim();
+  const token=$('token').value.trim();
+  if(!/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/.test(url)) throw Error('Pega la URL completa de Apps Script que termina en /exec.');
+  if(token.length<32) throw Error('El código privado debe tener al menos 32 caracteres.');
+  return {url,token};
+}
+$('saveConfig').onclick=()=>{
+  try{
+    const c=getConfig();
+    localStorage.setItem(CFG,JSON.stringify(c));
+    $('configStatus').textContent='Conexión guardada. Ya puedes grabar.';
+  }catch(e){$('configStatus').textContent=e.message;}
+};
+$('openApp').onclick=()=>{
+  try{const c=getConfig();window.open(c.url,'_blank','noopener');}
+  catch(e){$('recordStatus').textContent=e.message;}
+};
+
+function stopRecognition(){
+  if(recognition){try{recognition.onend=null;recognition.stop();}catch(e){} recognition=null;}
+}
+async function begin(){
+  if(busy||recorder)return;
+  try{
+    getConfig();
+    if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder) throw Error('Este navegador no admite grabación. Usa Chrome actualizado o Safari actualizado mediante HTTPS.');
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+    let opts={};
+    for(const type of ['audio/webm;codecs=opus','audio/webm','audio/mp4']){
+      if(MediaRecorder.isTypeSupported?.(type)){opts.mimeType=type;break;}
+    }
+    chunks=[];
+    recorder=new MediaRecorder(stream,opts);
+    recorder.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data);};
+    recorder.onerror=e=>{$('recordStatus').textContent='Error de grabación: '+(e.error?.message||'desconocido');};
+    recorder.onstop=sendRecording;
+    recorder.start(1000);
+    $('start').disabled=true;$('stop').disabled=false;
+    $('recordStatus').textContent='● Grabando. Pulsa STOP al terminar.';
+    $('transcript').textContent='';
+    finalText='';
+    const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+    if(SR){
+      recognition=new SR();recognition.lang='es-PE';recognition.continuous=true;recognition.interimResults=true;
+      recognition.onresult=e=>{
+        let interim='';
+        for(let i=e.resultIndex;i<e.results.length;i++){
+          const t=e.results[i][0].transcript;
+          if(e.results[i].isFinal)finalText+=t.trim()+' ';
+          else interim+=t;
+        }
+        $('transcript').textContent=(finalText+interim).trim();
+        $('transcript').scrollTop=$('transcript').scrollHeight;
+      };
+      recognition.onerror=e=>{if(e.error!=='no-speech'&&e.error!=='aborted')$('recordStatus').textContent='Grabando audio. La vista preliminar no está disponible; Gemini transcribirá al terminar.';};
+      recognition.onend=()=>{if(recorder?.state==='recording'&&recognition){try{recognition.start();}catch(e){}}};
+      try{recognition.start();}catch(e){}
+    }else{
+      $('transcript').textContent='Este navegador no ofrece transcripción preliminar. Gemini transcribirá el audio completo al pulsar STOP.';
+    }
+  }catch(e){
+    if(stream)stream.getTracks().forEach(t=>t.stop());
+    stream=null;recorder=null;
+    $('recordStatus').textContent='No se pudo iniciar el micrófono: '+e.message;
+  }
+}
+async function sendRecording(){
+  busy=true;stopRecognition();
+  $('recordStatus').textContent='Preparando y enviando audio… no cierres esta página.';
+  $('stop').disabled=true;
+  try{
+    const cfg=getConfig();
+    const mime=recorder?.mimeType||chunks[0]?.type||'audio/webm';
+    const ext=mime.includes('mp4')?'m4a':mime.includes('ogg')?'ogg':'webm';
+    const blob=new Blob(chunks,{type:mime});
+    if(!blob.size)throw Error('La grabación quedó vacía.');
+    if(blob.size>15*1024*1024)throw Error('El audio supera 15 MB. Graba en segmentos más cortos.');
+    const buffer=await blob.arrayBuffer();
+    const bytes=new Uint8Array(buffer);
+    let binary='';
+    const step=0x8000;
+    for(let i=0;i<bytes.length;i+=step)binary+=String.fromCharCode(...bytes.subarray(i,i+step));
+    const audio=btoa(binary);
+    const payload={
+      token:cfg.token,
+      id:crypto.randomUUID(),
+      filename:'grabacion-'+new Date().toISOString().replace(/[:.]/g,'-')+'.'+ext,
+      audio
+    };
+    // text/plain es una solicitud CORS simple. no-cors oculta la respuesta,
+    // pero permite enviar el cuerpo al doPost de Apps Script.
+    await fetch(cfg.url,{method:'POST',mode:'no-cors',redirect:'follow',
+      headers:{'Content-Type':'text/plain;charset=UTF-8'},
+      body:JSON.stringify(payload)});
+    $('recordStatus').textContent='Solicitud enviada. Abre tu aplicativo principal y pulsa «Actualizar notas y tareas». Gemini procesará el audio y lo guardará en Drive. Si no aparece en un minuto, revisa la ejecución de doPost en Apps Script.';
+  }catch(e){
+    $('recordStatus').textContent='No se pudo enviar la grabación: '+(e.message||String(e));
+  }finally{
+    if(stream)stream.getTracks().forEach(t=>t.stop());
+    stream=null;recorder=null;chunks=[];busy=false;
+    $('start').disabled=false;$('stop').disabled=true;
+  }
+}
+$('start').onclick=begin;
+$('stop').onclick=()=>{
+  if(recorder?.state==='recording'){
+    $('stop').disabled=true;
+    $('recordStatus').textContent='Deteniendo grabación…';
+    try{recorder.stop();}catch(e){$('recordStatus').textContent=e.message;}
+  }
+};
+loadConfig();
+</script>
+</body>
+</html>
